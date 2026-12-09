@@ -212,7 +212,7 @@ async function loadHistory() {
   $("history").querySelectorAll(".hist").forEach(h => h.onclick = () => { current = data[h.dataset.i].result; show(current); });
 }
 
-db.auth.onAuthStateChange(refresh);
+db.auth.onAuthStateChange(() => { setTimeout(refresh, 0); });
 refresh();
 </script>
 </body>
