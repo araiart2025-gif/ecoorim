@@ -170,37 +170,65 @@ function action(a) {
 
 // ---------- Карта ----------
 const KINDS = {
-  repair:  { title: "Ближайшие ателье и ремонт одежды", q: '["shop"="tailor"];nwr["craft"="tailor"];nwr["craft"="shoemaker"];nwr["shop"="shoe_repair"]' },
-  charity: { title: "Пункты, куда можно отдать вещи на благотворительность", q: '["shop"="charity"];nwr["amenity"="give_box"];nwr["social_facility"="clothing_bank"];nwr["amenity"="social_facility"]["social_facility:for"~"homeless|refugee|poor"]' },
-  recycle: { title: "Пункты приёма текстиля на переработку", q: '["amenity"="recycling"]["recycling:clothes"="yes"];nwr["amenity"="recycling"]["recycling:textiles"="yes"];nwr["amenity"="recycling"]["recycling:shoes"="yes"]' },
+  repair: { title: "Ателье и ремонт одежды и обуви рядом", search: "ателье",
+    strict: ['"shop"="tailor"', '"craft"="tailor"', '"craft"="shoemaker"', '"shop"="shoe_repair"',
+             '"name"~"ателье|пошив|ремонт одежды|ремонт обуви|tailor|тігін",i'] },
+  charity: { title: "Куда отдать вещи на благотворительность", search: "благотворительность приём вещей",
+    strict: ['"shop"="charity"', '"amenity"="give_box"', '"social_facility"="clothing_bank"', '"office"="charity"',
+             '"amenity"="recycling"]["recycling:clothes"="yes"',
+             '"name"~"благотвор|қайырымдылық|charity|милосерд",i'] },
+  recycle: { title: "Пункты приёма текстиля на переработку", search: "приём одежды на переработку",
+    strict: ['"amenity"="recycling"]["recycling:clothes"="yes"', '"amenity"="recycling"]["recycling:textiles"="yes"',
+             '"amenity"="recycling"]["recycling:shoes"="yes"',
+             '"amenity"="recycling"]["name"~"текстил|одежд|киім|textile|clothes",i'],
+    loose: ['"amenity"="recycling"'] },
 };
 function showMap(kind) {
   const k = KINDS[kind];
   $("mapBox").classList.remove("hidden");
-  $("mapTitle").innerHTML = `<b>${k.title}</b><br><span id="mapNote" class="msg" style="color:#5b6b60">Определяем ваше местоположение…</span>`;
+  $("mapTitle").innerHTML = `<b>${k.title}</b><br><span id="mapNote" class="msg" style="color:#5b6b60">Определяем ваше местоположение…</span><div id="mapLinks"></div>`;
   $("mapBox").scrollIntoView({ behavior: "smooth" });
   if (!navigator.geolocation) { $("mapNote").textContent = "Браузер не поддерживает геолокацию."; return; }
   navigator.geolocation.getCurrentPosition(async pos => {
     const { latitude: lat, longitude: lon } = pos.coords;
+    const q = encodeURIComponent(k.search);
+    $("mapLinks").innerHTML = `<p style="margin:8px 0 0;font-family:Arial,sans-serif;font-size:14px">Найти ещё: <a href="https://www.google.com/maps/search/${q}/@${lat},${lon},13z" target="_blank" rel="noopener">Google Карты</a> · <a href="https://2gis.kz/search/${q}" target="_blank" rel="noopener">2ГИС</a></p>`;
     if (map) map.remove();
-    map = L.map("map").setView([lat, lon], 13);
+    map = L.map("map").setView([lat, lon], 12);
     L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", { maxZoom: 19, attribution: "© участники OpenStreetMap" }).addTo(map);
-    L.circleMarker([lat, lon], { radius: 10, color: "#fff", weight: 3, fillColor: "#d33", fillOpacity: 1 }).addTo(map).bindPopup("<b>Вы здесь</b>").openPopup();
-    $("mapNote").textContent = "Ищем пункты в радиусе 15 км…";
+    const me = L.circleMarker([lat, lon], { radius: 10, color: "#fff", weight: 3, fillColor: "#d33", fillOpacity: 1 }).addTo(map).bindPopup("<b>Вы здесь</b>");
+    $("mapNote").textContent = "Ищем пункты в радиусе 30 км…";
     try {
-      const around = `(around:15000,${lat},${lon})`;
-      const query = `[out:json][timeout:25];(nwr${k.q};);out center 60;`.replace(/nwr\[/g, `nwr${around}[`);
+      const around = `(around:30000,${lat},${lon})`;
+      const mk = list => (list || []).map(f => `nwr${around}[${f}];`).join("");
+      const query = `[out:json][timeout:25];(${mk(k.strict)}${mk(k.loose)});out center 150;`;
       const resp = await fetch("https://overpass-api.de/api/interpreter", { method: "POST", body: "data=" + encodeURIComponent(query) });
       const data = await resp.json();
-      let n = 0;
+      const pts = [[lat, lon]]; let exact = 0, general = 0;
       (data.elements || []).forEach(el => {
         const p = el.lat ? [el.lat, el.lon] : el.center ? [el.center.lat, el.center.lon] : null;
-        if (!p) return; n++;
+        if (!p) return;
         const t = el.tags || {};
-        L.marker(p).addTo(map).bindPopup(`<b>${esc(t.name || "Без названия")}</b><br>${esc([t["addr:street"], t["addr:housenumber"]].filter(Boolean).join(" "))}`);
+        const addr = esc([t["addr:street"], t["addr:housenumber"]].filter(Boolean).join(" "));
+        const name = esc(t.name || "Без названия");
+        const loose = kind === "recycle" && !(t["recycling:clothes"] === "yes" || t["recycling:textiles"] === "yes" || t["recycling:shoes"] === "yes" || /текстил|одежд|киім|textile|clothes/i.test(t.name || ""));
+        pts.push(p);
+        if (loose) {
+          general++;
+          L.circleMarker(p, { radius: 8, color: "#fff", weight: 2, fillColor: "#8a8f87", fillOpacity: 0.9 }).addTo(map)
+            .bindPopup(`<b>${name}</b><br>${addr}<br><i>Общий пункт вторсырья. Уточните, принимают ли текстиль.</i>`);
+        } else {
+          exact++;
+          L.marker(p).addTo(map).bindPopup(`<b>${name}</b><br>${addr}`);
+        }
       });
-      $("mapNote").textContent = n ? `Найдено мест: ${n}. Нажмите на метку, чтобы увидеть подробности.` : "Рядом ничего не найдено в базе OpenStreetMap. Попробуйте другой вариант или поищите в картах телефона.";
-    } catch (e) { $("mapNote").textContent = "Не удалось загрузить точки. Попробуйте ещё раз через минуту."; }
+      if (pts.length > 1) map.fitBounds(pts, { padding: [30, 30], maxZoom: 15 });
+      me.openPopup();
+      let note = exact ? `Найдено мест: ${exact} (синие метки).` : "Точных мест в базе OpenStreetMap рядом не нашлось.";
+      if (general) note += ` Серые точки (${general}) это общие пункты вторсырья, уточните про текстиль.`;
+      if (!exact && !general) note += " Воспользуйтесь ссылками ниже, там данных обычно больше.";
+      $("mapNote").textContent = note;
+    } catch (e) { $("mapNote").textContent = "Не удалось загрузить точки. Попробуйте через минуту или воспользуйтесь ссылками ниже."; }
   }, () => { $("mapNote").textContent = "Нет доступа к местоположению. Разрешите его в настройках браузера и нажмите кнопку ещё раз."; });
 }
 
