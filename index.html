@@ -66,6 +66,7 @@ ul{padding-left:20px}
 <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
 <script src="config.js"></script>
+<script src="places.js"></script>
 <script>
 const db = window.supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
 const $ = id => document.getElementById(id);
@@ -109,7 +110,8 @@ $("file").onchange = async e => {
     current = res;
     show(res);
     if (res.is_textile !== false) {
-      await db.from("analyses").insert({ item_type: res.item_type, condition: res.condition, defects: res.defects, result: res, thumbnail: small });
+      const { error: insErr } = await db.from("analyses").insert({ item_type: res.item_type, condition: res.condition, defects: res.defects, result: res, thumbnail: small });
+      if (insErr) throw new Error("Не удалось сохранить в историю: " + insErr.message);
       loadHistory();
     }
     $("status").textContent = "";
@@ -183,8 +185,41 @@ const KINDS = {
              '"amenity"="recycling"]["name"~"текстил|одежд|киім|textile|clothes",i'],
     loose: ['"amenity"="recycling"'] },
 };
+let runId = 0;
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+function dist(a, b, c, d) {
+  const R = 6371, x = Math.PI / 180, dLa = (c - a) * x, dLo = (d - b) * x;
+  const h = Math.sin(dLa / 2) ** 2 + Math.cos(a * x) * Math.cos(c * x) * Math.sin(dLo / 2) ** 2;
+  return 2 * R * Math.asin(Math.sqrt(h));
+}
+async function geocode(p) {
+  const key = "geo:" + p.address;
+  try { const c = localStorage.getItem(key); if (c) return JSON.parse(c); } catch (e) {}
+  await sleep(1100); // правила бесплатного сервиса адресов: не чаще 1 запроса в секунду
+  try {
+    const r = await fetch("https://nominatim.openstreetmap.org/search?format=json&limit=1&q=" + encodeURIComponent("Алматы, " + p.address));
+    const d = await r.json();
+    if (!d.length) return null;
+    const c = [parseFloat(d[0].lat), parseFloat(d[0].lon)];
+    try { localStorage.setItem(key, JSON.stringify(c)); } catch (e) {}
+    return c;
+  } catch (e) { return null; }
+}
+async function addCustomPlaces(kind, lat, lon, pts, id) {
+  if (typeof PLACES === "undefined" || dist(lat, lon, 43.238, 76.945) > 60) return 0;
+  let n = 0;
+  for (const p of PLACES.filter(p => p.types.includes(kind))) {
+    const c = await geocode(p);
+    if (id !== runId) return n; // пользователь нажал другую кнопку
+    if (!c) continue;
+    n++; pts.push(c);
+    L.circleMarker(c, { radius: 9, color: "#fff", weight: 2, fillColor: "#2f6b4f", fillOpacity: 1 }).addTo(map)
+      .bindPopup(`<b>${esc(p.name)}</b><br>${esc(p.address)}, Алматы<br><i>${esc(p.note || "")}</i>`);
+  }
+  return n;
+}
 function showMap(kind) {
-  const k = KINDS[kind];
+  const k = KINDS[kind], id = ++runId;
   $("mapBox").classList.remove("hidden");
   $("mapTitle").innerHTML = `<b>${k.title}</b><br><span id="mapNote" class="msg" style="color:#5b6b60">Определяем ваше местоположение…</span><div id="mapLinks"></div>`;
   $("mapBox").scrollIntoView({ behavior: "smooth" });
@@ -197,14 +232,16 @@ function showMap(kind) {
     map = L.map("map").setView([lat, lon], 12);
     L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", { maxZoom: 19, attribution: "© участники OpenStreetMap" }).addTo(map);
     const me = L.circleMarker([lat, lon], { radius: 10, color: "#fff", weight: 3, fillColor: "#d33", fillOpacity: 1 }).addTo(map).bindPopup("<b>Вы здесь</b>");
-    $("mapNote").textContent = "Ищем пункты в радиусе 30 км…";
+    me.openPopup();
+    $("mapNote").textContent = "Ищем пункты рядом…";
+    const pts = [[lat, lon]]; let exact = 0, general = 0, mine = 0;
     try {
       const around = `(around:30000,${lat},${lon})`;
       const mk = list => (list || []).map(f => `nwr${around}[${f}];`).join("");
       const query = `[out:json][timeout:25];(${mk(k.strict)}${mk(k.loose)});out center 150;`;
       const resp = await fetch("https://overpass-api.de/api/interpreter", { method: "POST", body: "data=" + encodeURIComponent(query) });
       const data = await resp.json();
-      const pts = [[lat, lon]]; let exact = 0, general = 0;
+      if (id !== runId) return;
       (data.elements || []).forEach(el => {
         const p = el.lat ? [el.lat, el.lon] : el.center ? [el.center.lat, el.center.lon] : null;
         if (!p) return;
@@ -222,20 +259,26 @@ function showMap(kind) {
           L.marker(p).addTo(map).bindPopup(`<b>${name}</b><br>${addr}`);
         }
       });
-      if (pts.length > 1) map.fitBounds(pts, { padding: [30, 30], maxZoom: 15 });
-      me.openPopup();
-      let note = exact ? `Найдено мест: ${exact} (синие метки).` : "Точных мест в базе OpenStreetMap рядом не нашлось.";
-      if (general) note += ` Серые точки (${general}) это общие пункты вторсырья, уточните про текстиль.`;
-      if (!exact && !general) note += " Воспользуйтесь ссылками ниже, там данных обычно больше.";
-      $("mapNote").textContent = note;
-    } catch (e) { $("mapNote").textContent = "Не удалось загрузить точки. Попробуйте через минуту или воспользуйтесь ссылками ниже."; }
+    } catch (e) { /* карта OpenStreetMap недоступна, покажем только наш список */ }
+    if (id !== runId) return;
+    if (pts.length > 1) map.fitBounds(pts, { padding: [30, 30], maxZoom: 15 });
+    $("mapNote").textContent = "Загружаем адреса из нашего списка…";
+    mine = await addCustomPlaces(kind, lat, lon, pts, id);
+    if (id !== runId) return;
+    if (pts.length > 1) map.fitBounds(pts, { padding: [30, 30], maxZoom: 15 });
+    const parts = [];
+    if (mine) parts.push(`зелёные точки (${mine}): пункты из нашего списка`);
+    if (exact) parts.push(`синие метки (${exact}): из OpenStreetMap`);
+    if (general) parts.push(`серые точки (${general}): общие пункты вторсырья, уточните про текстиль`);
+    $("mapNote").textContent = parts.length ? "Найдено: " + parts.join("; ") + ". Нажмите на метку, чтобы увидеть адрес." : "Рядом ничего не нашлось. Воспользуйтесь ссылками ниже.";
   }, () => { $("mapNote").textContent = "Нет доступа к местоположению. Разрешите его в настройках браузера и нажмите кнопку ещё раз."; });
 }
 
 // ---------- История ----------
 async function loadHistory() {
   const { data, error } = await db.from("analyses").select("*").order("created_at", { ascending: false }).limit(30);
-  if (error || !data || !data.length) return;
+  if (error) { $("history").innerHTML = `<p class="msg">Не удалось загрузить историю: ${esc(error.message)}</p>`; return; }
+  if (!data || !data.length) return;
   $("history").innerHTML = data.map((x, i) => `<div class="hist" data-i="${i}"><img src="${esc(x.thumbnail)}" alt=""><div><b>${esc(x.item_type)}</b><br>${new Date(x.created_at).toLocaleDateString("ru-RU")}</div></div>`).join("");
   $("history").querySelectorAll(".hist").forEach(h => h.onclick = () => { current = data[h.dataset.i].result; show(current); });
 }
